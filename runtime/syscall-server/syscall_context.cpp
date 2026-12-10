@@ -16,6 +16,7 @@
 #include "handler/map_handler.hpp"
 #include <cstring>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #if __linux__
 #include "linux/perf_event.h"
 #include <linux/bpf.h>

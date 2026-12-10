@@ -21,31 +21,24 @@ if(${TEST_LCOV})
 endif()
 
 # Force link VM compat libraries so constructor-based factory registration is retained
-if(${BPFTIME_UBPF_JIT})
-  add_dependencies(bpftime-agent bpftime_ubpf_vm)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-agent PUBLIC bpftime_ubpf_vm)
-endif()
+
 
 if(${BPFTIME_LLVM_JIT})
   add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_llvm_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-agent PUBLIC bpftime_llvm_vm)
-  # Statically embed the compat_llvm constructor TU to guarantee VM factory registration in LD_PRELOAD context
-  target_sources(bpftime-agent PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
+  # Statically embed the VM factory constructor TUs to guarantee factory
+  # registration ("llvm", "apx_llvm") in the LD_PRELOAD agent
+  if(TARGET bpftime_apx_jit_obj)
+    target_sources(bpftime-agent PRIVATE
+      $<TARGET_OBJECTS:bpftime_llvm_vm_obj> $<TARGET_OBJECTS:bpftime_apx_jit_obj>)
+  else()
+    target_sources(bpftime-agent PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
+  endif()
 endif()
 
-# APX-aware VM backend: whole-archive so the __attribute__((constructor))
-# factory registration ("apx_llvm") is retained in the preload agent.
-if(${BPFTIME_LLVM_JIT} AND TARGET bpftime_apx_jit)
-  add_dependencies(bpftime-agent bpftime_apx_jit)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_apx_jit>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-agent PUBLIC bpftime_apx_jit)
-endif()
-
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
+if(${BPFTIME_ENABLE_CUDA_ATTACH} AND TARGET bpftime_nv_attach_impl)
   add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm bpftime_vm)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_nv_attach_impl>" "$<TARGET_FILE:bpftime_llvm_vm>" "$<TARGET_FILE:bpftime_vm>" "$<TARGET_FILE:llvmbpf_vm>" "-Wl,--no-whole-archive")
+  target_link_libraries(bpftime-agent PUBLIC
+    "-Wl,--whole-archive" bpftime_nv_attach_impl bpftime_llvm_vm bpftime_vm llvmbpf_vm "-Wl,--no-whole-archive")
   target_link_libraries(bpftime-agent PUBLIC bpftime_nv_attach_impl)
   target_include_directories(bpftime-agent PUBLIC ${NV_ATTACH_IMPL_INCLUDE})
   set(EXTRA_LINK_LIBS bpftime_llvm_vm

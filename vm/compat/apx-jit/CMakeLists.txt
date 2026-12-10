@@ -51,6 +51,20 @@ set(APX_LIFTER_SOURCES
 # Create APX JIT library
 add_library(bpftime_apx_jit STATIC ${APX_JIT_SOURCES} ${APX_LIFTER_SOURCES})
 
+# Object form of the factory-registration TU, embedded by the preload agent
+# (same pattern as bpftime_llvm_vm_obj in llvm-vm)
+add_library(bpftime_apx_jit_factory_obj OBJECT compat_apx_llvm.cpp)
+add_dependencies(bpftime_apx_jit_factory_obj bpftime_vm_compat spdlog::spdlog)
+target_include_directories(bpftime_apx_jit_factory_obj PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${SPDLOG_INCLUDE}
+  ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(bpftime_apx_jit_factory_obj PRIVATE
+  ${LLVM_DEFINITIONS} SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO)
+target_compile_features(bpftime_apx_jit_factory_obj PUBLIC cxx_std_20)
+add_library(bpftime_apx_jit_obj ALIAS bpftime_apx_jit_factory_obj)
+
 # Include directories
 target_include_directories(bpftime_apx_jit
   PUBLIC

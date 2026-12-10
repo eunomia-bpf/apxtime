@@ -12,22 +12,19 @@ add_library(bpftime-syscall-server SHARED
 
 # Force link VM compat libraries so constructor-based factory registration is retained
 # Ensure VM compat libraries are linked (once) via the runtime library instead of duplicating at server
-if(${BPFTIME_UBPF_JIT})
-  add_dependencies(bpftime-syscall-server bpftime_ubpf_vm)
-  target_link_options(bpftime-syscall-server PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_ubpf_vm)
-endif()
-
 if(${BPFTIME_LLVM_JIT})
   add_dependencies(bpftime-syscall-server bpftime_llvm_vm llvmbpf_vm)
-  target_link_options(bpftime-syscall-server PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_llvm_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_llvm_vm)
-endif()
-
-if(${BPFTIME_LLVM_JIT} AND TARGET bpftime_apx_jit)
-  add_dependencies(bpftime-syscall-server bpftime_apx_jit)
-  target_link_options(bpftime-syscall-server PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_apx_jit>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_apx_jit)
+  set(SS_VM_WHOLE_LIBS bpftime_llvm_vm)
+  if(TARGET bpftime_apx_jit)
+    add_dependencies(bpftime-syscall-server bpftime_apx_jit)
+    list(APPEND SS_VM_WHOLE_LIBS bpftime_apx_jit)
+  endif()
+  if(TARGET bpftime_ubpf_vm)
+    list(APPEND SS_VM_WHOLE_LIBS bpftime_ubpf_vm)
+  endif()
+  # whole-archive link ITEM keeps factory constructors (llvm/apx_llvm/ubpf)
+  target_link_libraries(bpftime-syscall-server PUBLIC
+    "-Wl,--whole-archive" ${SS_VM_WHOLE_LIBS} "-Wl,--no-whole-archive")
 endif()
 
 target_link_libraries(bpftime-syscall-server PUBLIC
