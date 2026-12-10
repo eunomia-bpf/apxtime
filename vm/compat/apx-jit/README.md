@@ -59,6 +59,50 @@ export BPFTIME_APX_ENABLED=1
 export BPFTIME_APX_ENABLED=0
 ```
 
+### End-to-end with Intel SDE (emulated APX)
+
+```bash
+SDE=./sde-external-9.58.0-2025-06-16-lin/sde64
+
+# 1. eBPF JIT with APX features (VM factory selection)
+BPFTIME_VM_NAME=apx_llvm $SDE -future -- ./your_victim
+
+# 2. Native hot-function DBT (LD_PRELOAD)
+$SDE -future -- env LD_PRELOAD=./build/vm/compat/apx-jit/benchmark/libapx_interceptor.so \
+    APX_OPT_SYMBOLS=compute_intensive ./apx_workload
+
+# 3. Unit + acceptance tests
+./vm/compat/apx-jit/test/run_sde_tests.sh
+```
+
+Environment variables:
+- `BPFTIME_VM_NAME=apx_llvm` — select the APX-aware eBPF JIT backend
+- `BPFTIME_APX_ENABLED=0` — force-disable APX (default: on if CPUID reports APX_F)
+- `APX_OPT_SYMBOLS` — comma-separated functions to hot-patch in the LD_PRELOAD interceptor
+- `BPFTIME_LLVM_CPU` / `BPFTIME_LLVM_FEATURES` — direct override of the JIT/AOT
+  target cpu/features (set automatically by the APX backend)
+
+Limitations (documented honestly):
+- Hot-patch targets must use the integer SysV ABI (<=6 integer args), non-variadic
+- The DBT path targets leaf functions (guest `call` into unlifted code is not followed)
+- Patching is not thread-safe against concurrent execution of the patched site
+- Signal delivery mid-APX-code loses R16-R31 state unless OS XSAVE support exists
+  (under SDE, avoid signal-heavy workloads)
+
+### Toolchain notes (2026-12-10 rebuild)
+
+The LLVM installation at `/usr/local` (clangir fork @ 41f477cd9) was rebuilt
+(Release-path: Debug + assertions, targets X86/BPF/NVPTX, static, no clang
+project — the preinstalled `clang` binary is statically linked and unaffected).
+The previous install crashed `opt`/`llvm-reduce` on valid lifted IR and showed
+nondeterministic heap corruption in pass-manager internals; if you observe
+LLVM assertions like "Added to wrong list?" in unrelated code, suspect a
+stale/partial LLVM install first.
+
+For the lifted-IR optimization pipeline, `apx_code_manager.cpp` uses a
+hand-picked pass list (`SAFE_PIPELINE`) instead of the default O2 pipeline;
+revisit once the fork tracks upstream llvm-project closer to release.
+
 ### API Usage
 
 ```cpp
