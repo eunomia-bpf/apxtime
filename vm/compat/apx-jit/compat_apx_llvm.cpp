@@ -92,6 +92,11 @@ void bpftime_apx_llvm_vm::initialize_apx_backend() {
         SPDLOG_INFO("APX JIT: CPU target: {}", llvm_cpu_target_);
         SPDLOG_INFO("APX JIT: Features: {}", llvm_features_);
 
+        // Transmit APX target config to the underlying llvm-jit (llvmbpf
+        // reads BPFTIME_LLVM_CPU / BPFTIME_LLVM_FEATURES for JIT and AOT).
+        ::setenv("BPFTIME_LLVM_CPU", llvm_cpu_target_.c_str(), 1);
+        ::setenv("BPFTIME_LLVM_FEATURES", llvm_features_.c_str(), 1);
+
         // Warm up APX registers
         warmup_apx_registers();
     } else {
