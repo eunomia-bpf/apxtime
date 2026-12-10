@@ -5,6 +5,8 @@ cmake_minimum_required(VERSION 3.16)
 
 # Find required packages
 find_package(LLVM REQUIRED CONFIG)
+# Link the shared libLLVM-22 (distro static archives are not consumable)
+set(LLVM_LINK_LLVM_DYLIB ON)
 
 # Get LLVM libraries
 llvm_map_components_to_libnames(llvm_libs
@@ -47,7 +49,7 @@ target_include_directories(apx_interceptor
 target_link_libraries(apx_interceptor
     PRIVATE
         bpftime_apx_jit
-        ${llvm_libs}
+        ${LLVM_LIBS_DYLIB}
         spdlog::spdlog
         pthread
         dl
@@ -55,6 +57,7 @@ target_link_libraries(apx_interceptor
 
 target_compile_features(apx_interceptor PRIVATE cxx_std_20)
 target_compile_definitions(apx_interceptor PRIVATE ${LLVM_DEFINITIONS})
+target_link_options(apx_interceptor PRIVATE "-Wl,-rpath,/usr/lib/llvm-22/lib")
 
 # ============================================================================
 # Standalone benchmark (no LD_PRELOAD)
@@ -72,13 +75,14 @@ target_include_directories(apx_benchmark_standalone
 target_link_libraries(apx_benchmark_standalone
     PRIVATE
         bpftime_apx_jit
-        ${llvm_libs}
+        ${LLVM_LIBS_DYLIB}
         spdlog::spdlog
         pthread
 )
 
 target_compile_features(apx_benchmark_standalone PRIVATE cxx_std_20)
 target_compile_definitions(apx_benchmark_standalone PRIVATE ${LLVM_DEFINITIONS})
+target_link_options(apx_benchmark_standalone PRIVATE "-Wl,-rpath,/usr/lib/llvm-22/lib")
 
 # ============================================================================
 # Install
