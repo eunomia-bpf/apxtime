@@ -15,3 +15,9 @@ if(${BPFTIME_UBPF_JIT})
   target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat spdlog "bpftime_ubpf_vm")
 endif()
 
+
+# APX-aware VM backend (registered via the "apx_llvm" VM factory)
+if(TARGET bpftime_apx_jit)
+  add_dependencies(bpftime_vm bpftime_apx_jit)
+  target_link_libraries(bpftime_vm PUBLIC bpftime_apx_jit)
+endif()

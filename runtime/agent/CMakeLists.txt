@@ -35,6 +35,14 @@ if(${BPFTIME_LLVM_JIT})
   target_sources(bpftime-agent PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
 endif()
 
+# APX-aware VM backend: whole-archive so the __attribute__((constructor))
+# factory registration ("apx_llvm") is retained in the preload agent.
+if(${BPFTIME_LLVM_JIT} AND TARGET bpftime_apx_jit)
+  add_dependencies(bpftime-agent bpftime_apx_jit)
+  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_apx_jit>" "-Wl,--no-whole-archive")
+  target_link_libraries(bpftime-agent PUBLIC bpftime_apx_jit)
+endif()
+
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
   add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm bpftime_vm)
   target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_nv_attach_impl>" "$<TARGET_FILE:bpftime_llvm_vm>" "$<TARGET_FILE:bpftime_vm>" "$<TARGET_FILE:llvmbpf_vm>" "-Wl,--no-whole-archive")

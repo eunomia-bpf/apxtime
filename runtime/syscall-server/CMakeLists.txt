@@ -24,6 +24,12 @@ if(${BPFTIME_LLVM_JIT})
   target_link_libraries(bpftime-syscall-server PUBLIC bpftime_llvm_vm)
 endif()
 
+if(${BPFTIME_LLVM_JIT} AND TARGET bpftime_apx_jit)
+  add_dependencies(bpftime-syscall-server bpftime_apx_jit)
+  target_link_options(bpftime-syscall-server PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_apx_jit>" "-Wl,--no-whole-archive")
+  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_apx_jit)
+endif()
+
 target_link_libraries(bpftime-syscall-server PUBLIC
     runtime
     -lpthread
