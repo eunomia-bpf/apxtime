@@ -242,10 +242,11 @@ void warmup_apx_registers() {
     // This uses inline assembly to touch R16-R31
     // The volatile prevents the compiler from optimizing these away
 #if defined(__GNUC__) && defined(__x86_64__)
-    // Note: This requires compiler support for APX inline assembly
-    // If the compiler doesn't support this, we skip the warmup
-    // GCC 14+ and Clang 19+ support APX inline assembly
-#if __GNUC__ >= 14 || (defined(__clang__) && __clang_major__ >= 19)
+    // Note: r16-r31 clobbers require the TU itself to target APX (built with
+    // -mapxf/-mapx, which defines __APX_EGPR__). A plain x86-64 target rejects
+    // them at assembly time, so the warmup compiles out there — the JIT'd code
+    // does not depend on this warmup.
+#if defined(__APX_EGPR__)
     asm volatile(
         "movq $0, %%r16\n\t"
         "movq $0, %%r17\n\t"

@@ -245,102 +245,63 @@ public:
     }
 
 #if HAVE_RELLUME
-    // Rellume handles
-    LLConfig* ll_config = nullptr;
-
-    void init_rellume() {
-        if (ll_config) return;
-
-        ll_config = ll_config_new();
-        ll_config_enable_overflow_intrinsics(ll_config, false);
-        ll_config_enable_fast_math(ll_config, true);
-
-        // Configure for x86-64
-        ll_config_set_architecture(ll_config, "x86_64");
+    // rellume memory callback thunk: adapts std::function to
+    // RellumeMemAccessCb. Returning 0 signals a read failure to rellume.
+    static size_t mem_thunk(size_t addr, uint8_t *buf, size_t len, void *ud)
+    {
+	auto *self = static_cast<Impl *>(ud);
+	if (!self || !self->mem_callback) {
+	    return 0;
+	}
+	return self->mem_callback(addr, buf, len) ? len : 0;
     }
 
-    void cleanup_rellume() {
-        if (ll_config) {
-            ll_config_free(ll_config);
-            ll_config = nullptr;
+    // Lift guest code at `addr` into `module` using the rellume C API.
+    // pc_base is configured so rip-relative guest memory accesses resolve to
+    // ORIGINAL runtime addresses regardless of where the JIT copy lands:
+    //   pc = base + (orig_pc - base) = orig_pc
+    std::optional<llvm::Function *> lift_into(uint64_t addr,
+                                              llvm::Module &module)
+    {
+        LLConfig *cfg = ll_config_new();
+        ll_config_set_architecture(cfg, "x86-64");
+        ll_config_set_position_independent_code(cfg, true);
+        ll_config_set_call_ret_clobber_flags(cfg, true);
+        ll_config_enable_verify_ir(cfg, false);
+        auto &ctx = module.getContext();
+        ll_config_set_pc_base(
+            cfg, static_cast<uintptr_t>(addr),
+            llvm::wrap(llvm::ConstantInt::get(
+                llvm::Type::getInt64Ty(ctx), addr)));
+
+        LLFunc *fn = ll_func_new(llvm::wrap(&module), cfg);
+        RellumeMemAccessCb cb = mem_callback ? &Impl::mem_thunk : nullptr;
+        int rc = ll_func_decode_cfg(fn, static_cast<uintptr_t>(addr), cb,
+                                    this);
+        if (rc < 0) {
+            SPDLOG_WARN("rellume decode_cfg failed at {:#x} rc={}", addr, rc);
+            ll_func_dispose(fn);
+            ll_config_free(cfg);
+            return std::nullopt;
         }
+        LLVMValueRef lifted = ll_func_lift(fn);
+        ll_func_dispose(fn);
+        ll_config_free(cfg);
+        if (!lifted) {
+            SPDLOG_WARN("rellume lift failed at {:#x}", addr);
+            return std::nullopt;
+        }
+        auto *entry = llvm::unwrap<llvm::Function>(lifted);
+        entry->setName("apx_lifted_entry");
+        return entry;
     }
 #endif
 
-    std::unordered_set<int> apply_apx_register_remapping(llvm::Module& module) {
-        std::unordered_set<int> apx_regs_used;
-
-        if (!apx_features.can_use_apx()) {
-            return apx_regs_used;
-        }
-
-        // Analyze the module to find temporary values that could use APX regs
-        for (auto& func : module) {
-            for (auto& bb : func) {
-                for (auto& inst : bb) {
-                    // Look for allocas and values that could benefit
-                    // from being in extended registers
-
-                    // For now, mark R16-R19 as potentially usable
-                    // Real implementation would do proper register allocation
-                    (void)inst;  // Suppress unused warning
-                }
-            }
-        }
-
-        // Add R16-R23 as available for temporaries
-        for (int i = REG_R16; i <= REG_R23; i++) {
-            apx_regs_used.insert(i);
-        }
-
-        SPDLOG_DEBUG("APX register remapping: {} extended regs available",
-                     apx_regs_used.size());
-
-        return apx_regs_used;
-    }
-
-    void apply_ndd_optimization(llvm::Module& module) {
-        if (!apx_features.has_ndd) return;
-
-        // NDD (New Data Destination) optimization:
-        // Convert patterns like:
-        //   mov dst, src1
-        //   add dst, src2
-        // To 3-operand form:
-        //   add dst, src1, src2 (using APX NDD encoding)
-
-        // This is done at the LLVM IR level by identifying
-        // copy-then-operate patterns
-        (void)module;  // Suppress unused warning
-
-        SPDLOG_DEBUG("Applied NDD optimization pass");
-    }
-
-    void apply_nf_optimization(llvm::Module& module) {
-        if (!apx_features.has_nf) return;
-
-        // NF (No Flags) optimization:
-        // When flags are not used after an operation, use
-        // the NF variant to avoid EFLAGS updates
-
-        // This requires liveness analysis on EFLAGS
-        (void)module;  // Suppress unused warning
-
-        SPDLOG_DEBUG("Applied NF (flag suppression) optimization pass");
-    }
 };
 
-RellumeLifter::RellumeLifter() : impl_(std::make_unique<Impl>()) {
-#if HAVE_RELLUME
-    impl_->init_rellume();
-#endif
-}
+RellumeLifter::RellumeLifter() : impl_(std::make_unique<Impl>()) {}
 
-RellumeLifter::~RellumeLifter() {
-#if HAVE_RELLUME
-    impl_->cleanup_rellume();
-#endif
-}
+RellumeLifter::~RellumeLifter() = default;
 
 void RellumeLifter::configure(const RellumeConfig& config) {
     impl_->config = config;
@@ -356,114 +317,103 @@ void RellumeLifter::set_symbol_callback(SymbolCallback callback) {
 
 std::optional<APXLiftResult> RellumeLifter::lift(uint64_t entry_addr,
                                                   llvm::LLVMContext& context) {
-    if (!impl_->mem_callback) {
-        SPDLOG_ERROR("Memory callback not set");
+#if HAVE_RELLUME
+    // rellume dereferences the lift address directly when no memory callback
+    // is configured — this lifts live process code in place.
+    auto module = std::make_unique<llvm::Module>("apx_lifted", context);
+    auto entry = impl_->lift_into(entry_addr, *module);
+    if (!entry) {
         return std::nullopt;
     }
+    APXLiftResult result;
+    result.module = std::move(module);
+    result.entry_function = *entry;
+    result.original_instructions = 0;  // rellume does not report counts
+    result.apx_regs_used = apply_apx_optimizations(*result.module);
+    result.xsave_mask =
+        SelectiveXSaveManager::compute_xsave_mask(result.apx_regs_used);
+    result.apx_optimizations = result.apx_regs_used.empty() ? 0 : 1;
 
-    // Read code from memory
-    std::vector<uint8_t> code(4096);  // Initial buffer
-    if (!impl_->mem_callback(entry_addr, code.data(), code.size())) {
-        SPDLOG_ERROR("Failed to read code at {:#x}", entry_addr);
-        return std::nullopt;
-    }
-
-    return lift_buffer(code.data(), code.size(), entry_addr, context);
+    SPDLOG_DEBUG("Lifted function at {:#x} -> {}", entry_addr,
+                 result.entry_function->getName().str());
+    return result;
+#else
+    SPDLOG_WARN("Rellume not available, cannot lift {:#x}", entry_addr);
+    return std::nullopt;
+#endif
 }
 
 std::optional<APXLiftResult> RellumeLifter::lift_buffer(const uint8_t* code,
                                                          size_t code_size,
                                                          uint64_t base_addr,
                                                          llvm::LLVMContext& context) {
-    APXLiftResult result;
-    (void)code;
-    (void)code_size;
-    (void)base_addr;
-
 #if HAVE_RELLUME
-    // Use Rellume for lifting
-    LLFunc* ll_func = ll_func_new(llvm::wrap(&context), impl_->ll_config);
-
-    // Set memory callback wrapper
-    ll_func_set_mem_callback(ll_func,
-        [](uint64_t addr, size_t len, void* user_data) -> uint8_t* {
-            auto* impl = static_cast<Impl*>(user_data);
-            static thread_local std::vector<uint8_t> buf;
-            buf.resize(len);
-            if (impl->mem_callback && impl->mem_callback(addr, buf.data(), len)) {
-                return buf.data();
-            }
-            return nullptr;
-        },
-        impl_.get());
-
-    // Decode and lift
-    int ret = ll_func_decode(ll_func, base_addr);
-    if (ret < 0) {
-        SPDLOG_ERROR("Rellume decode failed: {}", ret);
-        ll_func_dispose(ll_func);
+    // rellume dereferences the lift address directly; copy the caller-supplied
+    // buffer into a private RWX scratch mapping and lift from there.
+    size_t span = (code_size + 0xFFF) & ~size_t(0xFFF);
+    void* scratch = mmap(nullptr, span, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (scratch == MAP_FAILED) {
+        SPDLOG_ERROR("Failed to map scratch region for lifting");
         return std::nullopt;
     }
-
-    // Get LLVM function
-    llvm::Function* lifted_func = llvm::unwrap<llvm::Function>(
-        ll_func_get_llvm_function(ll_func));
-
-    // Create module and take ownership
-    result.module = std::make_unique<llvm::Module>("lifted", context);
-    // Note: In real code, we'd properly transfer the function
-
-    result.original_instructions = ret;
-    ll_func_dispose(ll_func);
-
-#else
-    // Rellume not available - create a stub module
-    SPDLOG_WARN("Rellume not available, x86-64 lifting not supported");
-
-    // Create a minimal stub module for testing APX features
-    result.module = std::make_unique<llvm::Module>("stub", context);
-
-    // Create a simple function that just returns
-    // LLVM 18+ uses opaque pointers, so use PointerType::get instead of getInt8PtrTy
-    auto* ptr_type = llvm::PointerType::get(context, 0);
-    auto* func_type = llvm::FunctionType::get(
-        llvm::Type::getVoidTy(context),
-        {ptr_type},
-        false);
-
-    result.entry_function = llvm::Function::Create(
-        func_type,
-        llvm::Function::ExternalLinkage,
-        "lifted_stub",
-        result.module.get());
-
-    auto* entry = llvm::BasicBlock::Create(context, "entry", result.entry_function);
-    llvm::IRBuilder<> builder(entry);
-    builder.CreateRetVoid();
-
+    memcpy(scratch, code, code_size);
+    auto module = std::make_unique<llvm::Module>("apx_lifted", context);
+    auto entry =
+        impl_->lift_into(reinterpret_cast<uint64_t>(scratch), *module);
+    munmap(scratch, span);
+    if (!entry) {
+        return std::nullopt;
+    }
+    APXLiftResult result;
+    result.module = std::move(module);
+    result.entry_function = *entry;
     result.original_instructions = 0;
-#endif
-
-    // Apply APX optimizations
     result.apx_regs_used = apply_apx_optimizations(*result.module);
-    result.xsave_mask = SelectiveXSaveManager::compute_xsave_mask(result.apx_regs_used);
+    result.xsave_mask =
+        SelectiveXSaveManager::compute_xsave_mask(result.apx_regs_used);
     result.apx_optimizations = result.apx_regs_used.empty() ? 0 : 1;
 
-    SPDLOG_INFO("Lifted {} instructions, APX regs used: {}, xsave_mask: {:#x}",
-                result.original_instructions,
-                result.apx_regs_used.size(),
-                result.xsave_mask);
-
+    SPDLOG_DEBUG("Lifted {} bytes from buffer (base {:#x})", code_size,
+                 base_addr);
     return result;
+#else
+    SPDLOG_WARN("Rellume not available, cannot lift buffer");
+    return std::nullopt;
+#endif
 }
 
 std::unordered_set<int> RellumeLifter::apply_apx_optimizations(llvm::Module& module) {
-    auto apx_regs = impl_->apply_apx_register_remapping(module);
+    std::unordered_set<int> apx_regs;
 
-    if (!apx_regs.empty()) {
-        impl_->apply_ndd_optimization(module);
-        impl_->apply_nf_optimization(module);
+    if (module.empty()) {
+        return apx_regs;
     }
+
+    // Run the standard optimization pipeline over the lifted IR. Whether the
+    // machine code actually uses APX encodings (EGPR/NDD/NF) is decided by
+    // the TargetMachine that compiles this module (see APXCodeManager).
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+
+    llvm::PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    auto MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+    MPM.run(module, MAM);
+
+    if (impl_->apx_features.can_use_apx()) {
+        apx_regs.insert(REG_R16);
+    }
+
+    SPDLOG_DEBUG("APX optimization pipeline over {} function(s)",
+                 module.getFunctionList().size());
 
     return apx_regs;
 }
