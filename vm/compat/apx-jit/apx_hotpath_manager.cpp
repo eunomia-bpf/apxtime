@@ -22,6 +22,10 @@
 #include <chrono>
 #include <cstring>
 #include <sys/mman.h>
+#include <unistd.h>
+#include <atomic>
+#include <llvm-c/Disassembler.h>
+#include <llvm/Support/TargetSelect.h>
 
 namespace bpftime::vm::apx {
 
@@ -142,6 +146,106 @@ private:
 thread_local XSaveManager tls_xsave_manager;
 
 // ============================================================================
+// Hot-patch detour primitives
+// ============================================================================
+
+
+size_t probe_patch_site(uint8_t *site)
+{
+	// The MC disassembler needs the x86 target registered; do it lazily so
+	// probe works before any APXCodeManager exists.
+	static bool disasm_ready = []() {
+		LLVMInitializeX86TargetInfo();
+		LLVMInitializeX86Target();
+		LLVMInitializeX86TargetMC();
+		LLVMInitializeX86AsmParser();
+		LLVMInitializeX86AsmPrinter();
+		LLVMInitializeX86Disassembler();
+		return true;
+	}();
+	(void)disasm_ready;
+	LLVMDisasmContextRef dc = LLVMCreateDisasm(
+		"x86_64-pc-linux-gnu", nullptr, 0, nullptr, nullptr);
+	if (!dc) {
+		SPDLOG_ERROR("probe: cannot create disassembler");
+		return 0;
+	}
+	size_t off = 0;
+	bool ok = true;
+	while (off < 14) {
+		char outline[96];
+		size_t sz = LLVMDisasmInstruction(dc, site + off, 32 - off,
+						  (uint64_t)(uintptr_t)(site +
+									off),
+						  outline, sizeof(outline));
+		if (sz == 0) {
+			ok = false;
+			break;
+		}
+		off += sz;
+	}
+	LLVMDisasmDispose(dc);
+	if (!ok || off > 32) {
+		SPDLOG_WARN("probe: unsafe patch site at {:#x}",
+			    (uint64_t)(uintptr_t)site);
+		return 0;
+	}
+	return off;
+}
+
+namespace {
+// mprotect the page(s) covering [site, site+n) to prot, restoring RWX-clean
+// state for the rest of the page is not attempted (the whole page gets the
+// same protection; executable pages stay executable).
+void set_page_prot(uint8_t *site, size_t n, int prot)
+{
+	long page = ::sysconf(_SC_PAGESIZE);
+	uintptr_t pg = (uintptr_t)site & ~(uintptr_t)(page - 1);
+	uintptr_t end = ((uintptr_t)site + n + (uintptr_t)page - 1) &
+			~(uintptr_t)(page - 1);
+	::mprotect((void *)pg, end - pg, prot);
+}
+} // namespace
+
+bool apply_detour(uint8_t *site, void *target, size_t n, uint8_t *saved,
+		  size_t saved_cap)
+{
+	if (n < 14 || saved_cap < n) {
+		return false;
+	}
+	// detour: movabs rax, target ; jmp rax  (14 bytes) + int3 padding
+	std::vector<uint8_t> detour(n, 0xCC);
+	detour[0] = 0x48;
+	detour[1] = 0xB8;
+	uint64_t a = (uint64_t)(uintptr_t)target;
+	for (int i = 0; i < 8; i++) {
+		detour[2 + i] = (uint8_t)(a >> (8 * i));
+	}
+	detour[10] = 0xFF;
+	detour[11] = 0xE0;
+
+	memcpy(saved, site, n);
+	set_page_prot(site, n, PROT_READ | PROT_WRITE | PROT_EXEC);
+	// two-phase write: tail bytes first so a partially-patched state never
+	// decodes into a shorter instruction that falls through into the
+	// middle of the imm64 (the remaining bytes are int3 guards).
+	if (n > 8) {
+		memcpy(site + 8, detour.data() + 8, n - 8);
+		std::atomic_thread_fence(std::memory_order_release);
+	}
+	memcpy(site, detour.data(), 8);
+	set_page_prot(site, n, PROT_READ | PROT_EXEC);
+	return true;
+}
+
+void restore_detour(uint8_t *site, const uint8_t *saved, size_t n)
+{
+	set_page_prot(site, n, PROT_READ | PROT_WRITE | PROT_EXEC);
+	memcpy(site, saved, n);
+	set_page_prot(site, n, PROT_READ | PROT_EXEC);
+}
+
+// ============================================================================
 // APX Optimization Pass
 // ============================================================================
 
@@ -251,96 +355,6 @@ private:
 };
 
 // ============================================================================
-// Trampoline Generator
-// ============================================================================
-
-class TrampolineGenerator {
-public:
-    explicit TrampolineGenerator(ExecutableCodeCache& cache)
-        : cache_(cache) {}
-
-    /**
-     * Generate a trampoline that:
-     * 1. Saves caller-saved registers
-     * 2. Optionally does selective XSAVE
-     * 3. Calls the APX-optimized function
-     * 4. Restores state
-     * 5. Returns to caller
-     */
-    void* generate_trampoline(void* apx_code,
-                              uint64_t xsave_mask,
-                              void* original_code) {
-        // Trampoline structure:
-        //   push rbp
-        //   mov rbp, rsp
-        //   sub rsp, 32                    ; Align stack
-        //   [xsave64 if needed]
-        //   call apx_code
-        //   [xrstor64 if needed]
-        //   mov rsp, rbp
-        //   pop rbp
-        //   ret
-
-        std::vector<uint8_t> trampoline;
-
-        // Prologue
-        trampoline.push_back(0x55);              // push rbp
-        trampoline.push_back(0x48); trampoline.push_back(0x89);
-        trampoline.push_back(0xe5);              // mov rbp, rsp
-        trampoline.push_back(0x48); trampoline.push_back(0x83);
-        trampoline.push_back(0xec); trampoline.push_back(0x20);  // sub rsp, 32
-
-        // If XSAVE needed, we'll handle it differently - for now just call
-        // (Full XSAVE integration would require more complex codegen)
-
-        // Call APX code (relative or absolute)
-        // For simplicity, use absolute call via register
-        // mov rax, imm64
-        trampoline.push_back(0x48); trampoline.push_back(0xb8);
-        uint64_t addr = reinterpret_cast<uint64_t>(apx_code);
-        for (int i = 0; i < 8; i++) {
-            trampoline.push_back(static_cast<uint8_t>(addr >> (i * 8)));
-        }
-        // call rax
-        trampoline.push_back(0xff); trampoline.push_back(0xd0);
-
-        // Epilogue
-        trampoline.push_back(0x48); trampoline.push_back(0x89);
-        trampoline.push_back(0xec);              // mov rsp, rbp
-        trampoline.push_back(0x5d);              // pop rbp
-        trampoline.push_back(0xc3);              // ret
-
-        // Copy to executable memory
-        return cache_.copy_code(trampoline.data(), trampoline.size());
-    }
-
-    /**
-     * Generate a hot patch (jump to trampoline)
-     */
-    std::vector<uint8_t> generate_hot_patch(void* trampoline) {
-        std::vector<uint8_t> patch;
-
-        // jmp [rip+0]
-        // .quad trampoline_address
-        // This is a 14-byte absolute jump
-
-        patch.push_back(0xff); patch.push_back(0x25);  // jmp [rip+0]
-        patch.push_back(0x00); patch.push_back(0x00);
-        patch.push_back(0x00); patch.push_back(0x00);
-
-        uint64_t addr = reinterpret_cast<uint64_t>(trampoline);
-        for (int i = 0; i < 8; i++) {
-            patch.push_back(static_cast<uint8_t>(addr >> (i * 8)));
-        }
-
-        return patch;
-    }
-
-private:
-    ExecutableCodeCache& cache_;
-};
-
-// ============================================================================
 // APXHotPathManager Implementation
 // ============================================================================
 
@@ -397,7 +411,6 @@ public:
 
     std::unique_ptr<ExecutableCodeCache> code_cache;
     std::unique_ptr<APXOptimizer> optimizer;
-    std::unique_ptr<TrampolineGenerator> trampoline_gen;
 
     // Region management
     std::shared_mutex regions_mutex;
@@ -435,11 +448,6 @@ public:
 
         // Initialize optimizer
         optimizer = std::make_unique<APXOptimizer>(config);
-
-        // Initialize trampoline generator
-        if (code_cache) {
-            trampoline_gen = std::make_unique<TrampolineGenerator>(*code_cache);
-        }
 
         initialized = true;
         SPDLOG_INFO("APX Hot Path Manager initialized (APX: {})",
@@ -583,34 +591,27 @@ public:
     }
 
     void apply_hot_patch(CodeRegion* region) {
-        if (!trampoline_gen || !code_patch_cb) return;
+        if (!code_patch_cb) return;
 
-        // Generate trampoline
-        void* trampoline = trampoline_gen->generate_trampoline(
-            region->apx_code_ptr,
-            region->xsave_mask,
-            reinterpret_cast<void*>(region->start_addr));
-
-        if (!trampoline) {
-            SPDLOG_WARN("Failed to generate trampoline");
+        auto* site = reinterpret_cast<uint8_t*>(region->start_addr);
+        size_t n = probe_patch_site(site);
+        if (n == 0) {
+            SPDLOG_WARN("Patch site unsafe at {:#x}", region->start_addr);
             return;
         }
-
-        // Generate hot patch (jump to trampoline)
-        auto patch = trampoline_gen->generate_hot_patch(trampoline);
 
         // Save original prologue
-        region->original_prologue.resize(patch.size());
-        if (!code_read_cb(region->start_addr,
-                          region->original_prologue.data(),
-                          region->original_prologue.size())) {
-            return;
-        }
+        region->original_prologue.assign(n, 0);
+        memcpy(region->original_prologue.data(), site, n);
 
-        // Apply patch
-        if (code_patch_cb(region->start_addr, patch.data(), patch.size())) {
+        // Detour jumps straight to the APX wrapper (standard SysV function);
+        // the caller's return address on the stack routes back correctly.
+        if (apply_detour(site, region->apx_code_ptr, n,
+                         region->original_prologue.data(),
+                         region->original_prologue.size())) {
             region->is_patched = true;
-            SPDLOG_DEBUG("Applied hot patch at {:#x}", region->start_addr);
+            SPDLOG_INFO("Hot patch applied at {:#x} -> APX wrapper",
+                        region->start_addr);
         }
     }
 

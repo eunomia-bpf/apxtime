@@ -306,6 +306,33 @@ private:
 };
 
 /**
+ * @brief Probe a function prologue for a safe 14-byte detour overwrite
+ *
+ * Disassembles with the LLVM MC disassembler until the first instruction
+ * boundary >= 14 bytes. Function must be at least that long and fully
+ * decodable.
+ *
+ * @return overwrite size N (>=14, full instructions), or 0 if unsafe
+ */
+size_t probe_patch_site(uint8_t *site);
+
+/**
+ * @brief Atomically redirect `site` to `target` (movabs rax/jmp rax detour)
+ *
+ * Saves the original N bytes into `saved` first. Single-threaded-safety:
+ * patching relies on no concurrent execution of `site`.
+ *
+ * @return true on success
+ */
+bool apply_detour(uint8_t *site, void *target, size_t n, uint8_t *saved,
+                  size_t saved_cap);
+
+/**
+ * @brief Restore previously saved prologue bytes
+ */
+void restore_detour(uint8_t *site, const uint8_t *saved, size_t n);
+
+/**
  * @brief Global APX manager instance
  *
  * For convenience when integrating with existing code.
