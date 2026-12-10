@@ -70,8 +70,9 @@ struct Timer {
 #define APX_HOT_PATH __attribute__((noinline, visibility("default")))
 
 // Hot path 1: Compute-intensive function with many local variables
-// Benefits from R16-R31 to avoid register spills
-APX_HOT_PATH
+// Benefits from R16-R31 to avoid register spills. extern "C" so the
+// LD_PRELOAD interceptor can dlsym() the unmangled name.
+extern "C" APX_HOT_PATH
 uint64_t compute_intensive(const uint64_t* data, size_t count) {
     // Use many local variables to stress register allocation
     uint64_t sum = 0;

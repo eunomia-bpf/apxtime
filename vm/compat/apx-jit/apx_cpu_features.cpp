@@ -171,10 +171,8 @@ std::string get_llvm_apx_features(const APXFeatures& features) {
         append_feature("avx512vl", true);
     }
 
-    // AVX10 (if available)
-    if (features.has_avx10) {
-        append_feature("avx10.1-256", true);
-    }
+    // NOTE: avx10.x feature strings are not recognized by LLVM 22.1.8
+    // ("not a recognized feature" warnings); AVX-512 bits above suffice.
 
     SPDLOG_DEBUG("APX: LLVM feature string: {}", result);
     return result;

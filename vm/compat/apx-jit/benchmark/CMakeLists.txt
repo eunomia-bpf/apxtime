@@ -30,6 +30,8 @@ add_executable(apx_workload
     workload.cpp
 )
 
+# export symbols so LD_PRELOAD interceptor can dlsym() the hot functions
+target_link_options(apx_workload PRIVATE "-rdynamic")
 target_compile_features(apx_workload PRIVATE cxx_std_17)
 target_link_libraries(apx_workload PRIVATE pthread)
 

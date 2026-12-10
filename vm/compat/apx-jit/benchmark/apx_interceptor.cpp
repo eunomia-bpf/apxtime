@@ -78,7 +78,10 @@ struct PatchEntry {
     std::vector<uint8_t> saved;
     void* wrapper;
 };
-static std::unordered_map<std::string, PatchEntry> g_patches;
+// NOTE: a vector rather than unordered_map — the map's first-insert path
+// div-faulted in this environment (bucket_count=0); patches are few, linear
+// lookup is fine.
+static std::vector<std::pair<std::string, PatchEntry>> g_patches;
 
 // Original function pointers
 static int (*real_swapcontext)(ucontext_t*, const ucontext_t*) = nullptr;
@@ -221,6 +224,15 @@ static void init_interceptor() {
         g_code_manager = nullptr;
     }
 
+    // Diagnostic: exercise the patch table BEFORE any LLVM-heavy work to
+    // separate STL/binding issues from translation side effects.
+    if (g_verbose) {
+        g_patches.emplace_back("__apx_probe__", PatchEntry{});
+        fprintf(stderr, "[APX Interceptor] probe map ok, size=%zu\n",
+                g_patches.size());
+        g_patches.pop_back();
+    }
+
     // Detect APX features
     auto features = detect_apx_features();
 
@@ -270,7 +282,7 @@ static bool apx_hotpatch_install(const char* name) {
         return false;
     }
     e.wrapper = fn;
-    g_patches[name] = std::move(e);
+    g_patches.emplace_back(name, std::move(e));
     g_stats.functions_patched++;
     fprintf(stderr, "[APX] patched %s (%p) -> wrapper %p (%zu prologue bytes)\n",
             name, addr, fn, n);

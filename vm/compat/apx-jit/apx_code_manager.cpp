@@ -214,6 +214,13 @@ public:
         Value *cpu = cpu_alloc;
         Value *gstack = gstack_alloc;
 
+        // Zero the whole cpu struct first: rellume-lifted code reads slots we
+        // do not initialize (unused GPRs, xmm area) — garbage there can
+        // produce misbehavior (e.g. divide-by-zero SIGFPE in guest code).
+        for (unsigned slot = 0; slot < CPU_SLOTS; slot++) {
+            b.CreateStore(ConstantInt::get(i64, 0),
+                          b.CreateGEP(i64, cpu, { b.getInt64(slot) }));
+        }
         auto st = [&](unsigned slot, Value *v) {
             // cpu points at a scalar i64 — GEP takes a single index
             Value *loc = b.CreateGEP(i64, cpu, { b.getInt64(slot) });
