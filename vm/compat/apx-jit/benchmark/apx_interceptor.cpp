@@ -33,6 +33,7 @@
 #include <chrono>
 
 #include "apx_cpu_features.hpp"
+#include "apx_code_manager.hpp"
 #include "apx_hotpath_manager.hpp"
 
 using namespace bpftime::vm::apx;
@@ -61,9 +62,23 @@ struct InterceptorStats {
     std::atomic<uint64_t> xsave_selective_calls{0};
     std::atomic<uint64_t> bytes_saved{0};  // Bytes not saved due to selective XSAVE
     std::atomic<uint64_t> total_time_ns{0};
+    std::atomic<uint64_t> functions_patched{0};
+    std::atomic<uint64_t> functions_lifted{0};
 };
 
 static InterceptorStats g_stats;
+
+// APX lift+recompile engine
+static APXCodeManager* g_code_manager = nullptr;
+
+// One hot patch: site, overwrite size, saved prologue, wrapper entry
+struct PatchEntry {
+    uint8_t* site;
+    size_t n;
+    std::vector<uint8_t> saved;
+    void* wrapper;
+};
+static std::unordered_map<std::string, PatchEntry> g_patches;
 
 // Original function pointers
 static int (*real_swapcontext)(ucontext_t*, const ucontext_t*) = nullptr;
@@ -196,6 +211,16 @@ static void init_interceptor() {
         g_apx_manager = nullptr;
     }
 
+    // Lift+recompile engine (LLJIT with APX subtarget features)
+    g_code_manager = new APXCodeManager();
+    if (!g_code_manager->initialize()) {
+        if (g_verbose) {
+            fprintf(stderr, "[APX Interceptor] code manager init failed\n");
+        }
+        delete g_code_manager;
+        g_code_manager = nullptr;
+    }
+
     // Detect APX features
     auto features = detect_apx_features();
 
@@ -208,6 +233,62 @@ static void init_interceptor() {
     }
 
     g_initialized = true;
+}
+
+// ============================================================================
+// Hot-function APX patching (lift -> recompile -> detour)
+// ============================================================================
+
+// Install an APX hot patch on a resolved symbol
+static bool apx_hotpatch_install(const char* name) {
+    if (!g_code_manager) return false;
+    void* addr = dlsym(RTLD_DEFAULT, name);
+    if (!addr) {
+        if (g_verbose) fprintf(stderr, "[APX] symbol not found: %s\n", name);
+        return false;
+    }
+    auto* site = static_cast<uint8_t*>(addr);
+    size_t n = probe_patch_site(site);
+    if (n == 0) {
+        fprintf(stderr, "[APX] unsafe patch site: %s\n", name);
+        return false;
+    }
+    std::string wrapper = std::string("apx_wrap_") + name;
+    void* fn = g_code_manager->translate_live(reinterpret_cast<uint64_t>(addr),
+                                              wrapper);
+    if (!fn) {
+        fprintf(stderr, "[APX] translation failed: %s\n", name);
+        return false;
+    }
+    g_stats.functions_lifted++;
+    PatchEntry e;
+    e.site = site;
+    e.n = n;
+    e.saved.resize(n);
+    if (!apply_detour(site, fn, n, e.saved.data(), e.saved.size())) {
+        fprintf(stderr, "[APX] apply_detour failed: %s\n", name);
+        return false;
+    }
+    e.wrapper = fn;
+    g_patches[name] = std::move(e);
+    g_stats.functions_patched++;
+    fprintf(stderr, "[APX] patched %s (%p) -> wrapper %p (%zu prologue bytes)\n",
+            name, addr, fn, n);
+    return true;
+}
+
+// Install patches for APX_OPT_SYMBOLS=fn1,fn2,...
+static void install_from_env() {
+    const char* syms = getenv("APX_OPT_SYMBOLS");
+    if (!syms || !*syms) return;
+    char* buf = strdup(syms);
+    char* saveptr = nullptr;
+    for (char* tok = strtok_r(buf, ",", &saveptr); tok;
+         tok = strtok_r(nullptr, ",", &saveptr)) {
+        while (*tok == ' ') tok++;
+        if (*tok) apx_hotpatch_install(tok);
+    }
+    free(buf);
 }
 
 // ============================================================================
@@ -331,6 +412,8 @@ void apx_interceptor_print_stats() {
     fprintf(stderr, "APX optimized:         %lu\n", g_stats.swapcontext_apx_optimized.load());
     fprintf(stderr, "Selective XSAVE calls: %lu\n", g_stats.xsave_selective_calls.load());
     fprintf(stderr, "Bytes saved:           %lu\n", g_stats.bytes_saved.load());
+    fprintf(stderr, "Functions patched:     %lu\n", g_stats.functions_patched.load());
+    fprintf(stderr, "Functions lifted:      %lu\n", g_stats.functions_lifted.load());
     fprintf(stderr, "Total overhead (ns):   %lu\n", g_stats.total_time_ns.load());
 
     if (g_stats.swapcontext_calls > 0) {
@@ -365,6 +448,7 @@ void apx_interceptor_mark_context_apx(ucontext_t* ctx, uint64_t apx_regs_mask) {
 __attribute__((constructor))
 static void apx_interceptor_init() {
     init_interceptor();
+    install_from_env();
 
     if (g_verbose) {
         fprintf(stderr, "[APX Interceptor] Library loaded\n");
@@ -380,5 +464,9 @@ static void apx_interceptor_fini() {
     if (g_apx_manager) {
         delete g_apx_manager;
         g_apx_manager = nullptr;
+    }
+    if (g_code_manager) {
+        delete g_code_manager;
+        g_code_manager = nullptr;
     }
 }
