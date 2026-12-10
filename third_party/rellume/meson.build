@@ -24,7 +24,7 @@ if not libllvm.found()
   # Try static libraries.
   libllvm = dependency('llvm', version: llvm_version, static: true,
                        method: 'config-tool', include_type: 'system',
-                       modules: ['x86', 'aarch64', 'riscv', 'executionengine'])
+                       modules: ['x86', 'executionengine'])
 endif
 
 architectures = []

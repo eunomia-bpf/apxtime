@@ -390,30 +390,13 @@ std::unordered_set<int> RellumeLifter::apply_apx_optimizations(llvm::Module& mod
         return apx_regs;
     }
 
-    // Run the standard optimization pipeline over the lifted IR. Whether the
-    // machine code actually uses APX encodings (EGPR/NDD/NF) is decided by
-    // the TargetMachine that compiles this module (see APXCodeManager).
-    llvm::LoopAnalysisManager LAM;
-    llvm::FunctionAnalysisManager FAM;
-    llvm::CGSCCAnalysisManager CGAM;
-    llvm::ModuleAnalysisManager MAM;
-
-    llvm::PassBuilder PB;
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
-    auto MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
-    MPM.run(module, MAM);
-
+    // The heavy optimization pipeline runs in APXCodeManager::finish_translation
+    // AFTER the module's DataLayout/TargetTriple are pinned to the JIT's
+    // (running the default pipeline on a layout-less module trips LLVM
+    // assertions in layout-dependent passes). Here we only report APX usage.
     if (impl_->apx_features.can_use_apx()) {
         apx_regs.insert(REG_R16);
     }
-
-    SPDLOG_DEBUG("APX optimization pipeline over {} function(s)",
-                 module.getFunctionList().size());
 
     return apx_regs;
 }
@@ -422,13 +405,15 @@ std::vector<uint8_t> RellumeLifter::generate_apx_code(llvm::Module& module,
                                                        uint64_t& xsave_mask) {
     std::vector<uint8_t> result;
 
-    // Initialize LLVM targets
+    // Initialize the x86 target (all-target init would drag in every LLVM
+    // target component; only x86 is used for APX codegen). These are
+    // extern "C" symbols declared in llvm/Support/TargetSelect.h.
     static bool llvm_init = false;
     if (!llvm_init) {
-        llvm::InitializeAllTargetInfos();
-        llvm::InitializeAllTargets();
-        llvm::InitializeAllTargetMCs();
-        llvm::InitializeAllAsmPrinters();
+        LLVMInitializeX86TargetInfo();
+        LLVMInitializeX86Target();
+        LLVMInitializeX86TargetMC();
+        LLVMInitializeX86AsmPrinter();
         llvm_init = true;
     }
 
