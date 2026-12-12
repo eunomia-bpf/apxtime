@@ -92,19 +92,27 @@ Limitations (documented honestly):
 - Signal delivery mid-APX-code loses R16-R31 state unless OS XSAVE support exists
   (under SDE, avoid signal-heavy workloads)
 
-### Toolchain notes (2026-12-10 rebuild)
+### Toolchain notes
 
-The LLVM installation at `/usr/local` (clangir fork @ 41f477cd9) was rebuilt
-(Release-path: Debug + assertions, targets X86/BPF/NVPTX, static, no clang
-project — the preinstalled `clang` binary is statically linked and unaffected).
-The previous install crashed `opt`/`llvm-reduce` on valid lifted IR and showed
-nondeterministic heap corruption in pass-manager internals; if you observe
-LLVM assertions like "Added to wrong list?" in unrelated code, suspect a
-stale/partial LLVM install first.
+bpftime builds against the official LLVM 22.1.8 (`/usr/lib/llvm-22`, shared
+`libLLVM-22`): configure with `-DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm
+-DENABLE_LLVM_SHARED=ON`. Ubuntu's static LLVM archives are not consumable
+(missing `User::operator delete` symbols), so the shared library is linked
+directly with an rpath. The whole project is compiled with
+`/usr/lib/llvm-22/bin/clang++` (GCC-15-compiled consumers plus clang-built
+LLVM showed unexplained heap corruption on this machine).
 
-For the lifted-IR optimization pipeline, `apx_code_manager.cpp` uses a
-hand-picked pass list (`SAFE_PIPELINE`) instead of the default O2 pipeline;
-revisit once the fork tracks upstream llvm-project closer to release.
+The previously used clangir fork (`/usr/local`, @41f477cd9) has a
+deterministic AnalysisManager/use-list defect — a ~160-line pure-LLVM
+program (LLJIT + parseAssemblyInto + any default pipeline) double-frees an
+analysis result on both its GCC and clang builds. If you see assertions like
+"Added to wrong list?" / "Pointer doesn't have a use list!" in that fork,
+it is the known defect, not your code.
+
+Also note: the analysis managers MUST be declared in the order
+`LoopAnalysisManager, FunctionAnalysisManager, CGSCCAnalysisManager,
+ModuleAnalysisManager` — they are destroyed in reverse, and MAM's results
+reference the inner managers through cross-registered proxies.
 
 ### API Usage
 
