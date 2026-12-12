@@ -18,6 +18,8 @@
 #include "apx_hotpath_manager.hpp"
 #include <spdlog/spdlog.h>
 #include <bpftime_vm_compat.hpp>
+#include <cstring>
+#include <cstdlib>
 
 // Include LLVM headers for target machine configuration
 #include <llvm/Support/TargetSelect.h>
@@ -229,13 +231,25 @@ std::optional<compat::precompiled_ebpf_function> bpftime_apx_llvm_vm::compile() 
         return std::nullopt;
     }
 
-    // If APX is active, wrap the JIT function with APX hot path manager
+    // If APX is active, optionally wrap the JIT function with the APX hot
+    // path manager (rellume re-lift of the JIT output). OPT-IN via
+    // BPFTIME_APX_WRAP_JIT=1: the eBPF JIT already emits APX encodings via
+    // the APX subtarget features, and re-lifting only supports LEAF guest
+    // functions — programs with helper calls must not be wrapped.
     if (apx_active_ && apx_features_.can_use_apx()) {
         auto& manager = get_apx_manager();
 
         // Get function pointer from result (precompiled_ebpf_function is a function pointer type)
         auto func_ptr = *result;
 
+        const char *wrap_env = ::getenv("BPFTIME_APX_WRAP_JIT");
+        bool wrap_jit = wrap_env && (strcmp(wrap_env, "1") == 0 ||
+                                     strcmp(wrap_env, "true") == 0);
+        if (!wrap_jit) {
+            SPDLOG_DEBUG("APX JIT: JIT output re-lift disabled (set "
+                         "BPFTIME_APX_WRAP_JIT=1 to opt in)");
+            return result;
+        }
         if (func_ptr) {
             // Assign a unique program ID
             uint32_t prog_id = g_program_id_counter++;

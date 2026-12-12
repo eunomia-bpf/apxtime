@@ -81,6 +81,9 @@ Environment variables:
 - `APX_OPT_SYMBOLS` — comma-separated functions to hot-patch in the LD_PRELOAD interceptor
 - `BPFTIME_LLVM_CPU` / `BPFTIME_LLVM_FEATURES` — direct override of the JIT/AOT
   target cpu/features (set automatically by the APX backend)
+- `BPFTIME_APX_WRAP_JIT=1` — opt in to re-lifting JIT output through the
+  rellume DBT (leaf functions only; default off — the eBPF JIT already emits
+  APX encodings via the subtarget features)
 
 Limitations (documented honestly):
 - Hot-patch targets must use the integer SysV ABI (<=6 integer args), non-variadic
